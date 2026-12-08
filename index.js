@@ -19,6 +19,11 @@ const AUTH_DIR = path.join(BASE_DIR, 'auth_info');
 const TMP_DIR = path.join(BASE_DIR, 'tmp');
 const COVER_PATH = path.join(BASE_DIR, 'cover.png');
 
+const PACK_NAME = 'SoundSticker';
+const PACK_AUTHOR = 'DanielBot';
+const MAX_STICKER_BYTES = 950000;
+const MAX_AUDIO_BYTES = 950000;
+
 fs.mkdirSync(AUTH_DIR, { recursive: true });
 fs.mkdirSync(TMP_DIR, { recursive: true });
 
@@ -64,23 +69,14 @@ function encodeFieldBytes(fieldNum, buf) {
 
 function buildWaExifChunk(metadataObj) {
     const jsonBytes = Buffer.from(JSON.stringify(metadataObj), 'utf8');
-    const ifdOffset = 8;
-    const valueOffset = ifdOffset + 2 + 12 + 4;
-
-    const tiff = Buffer.alloc(valueOffset + jsonBytes.length);
-    tiff.write('MM', 0, 'ascii');
-    tiff.writeUInt16BE(0x002a, 2);
-    tiff.writeUInt32BE(ifdOffset, 4);
-
-    tiff.writeUInt16BE(1, 8);
-    tiff.writeUInt16BE(0x5741, 10);
-    tiff.writeUInt16BE(1, 12);
-    tiff.writeUInt32BE(jsonBytes.length, 14);
-    tiff.writeUInt32BE(valueOffset, 18);
-    tiff.writeUInt32BE(0, 22);
-
-    jsonBytes.copy(tiff, valueOffset);
-    return tiff;
+    // Standard WhatsApp sticker EXIF header (little-endian, tag 0x5741, JSON at offset 22)
+    const header = Buffer.from([
+        0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x41, 0x57, 0x07, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x16, 0x00, 0x00, 0x00
+    ]);
+    header.writeUInt32LE(jsonBytes.length, 14);
+    return Buffer.concat([header, jsonBytes]);
 }
 
 function attachExifToWebp(webpBuffer, exifPayload, isAnimated) {
@@ -112,11 +108,13 @@ function attachExifToWebp(webpBuffer, exifPayload, isAnimated) {
     const vp8xChunk = Buffer.alloc(18);
     vp8xChunk.write('VP8X', 0, 'ascii');
     vp8xChunk.writeUInt32LE(10, 4);
-    vp8xChunk.writeUInt8(isAnimated ? 0x12 : 0x10, 8);
+    // 0x10 = alpha, 0x08 = has EXIF, 0x02 = animated
+    vp8xChunk.writeUInt8(isAnimated ? 0x1a : 0x18, 8);
     vp8xChunk.writeUIntLE(511, 12, 3);
     vp8xChunk.writeUIntLE(511, 15, 3);
 
-    const body = Buffer.concat([vp8xChunk, exifChunk, ...chunks]);
+    // EXIF must come after the image data
+    const body = Buffer.concat([vp8xChunk, ...chunks, exifChunk]);
     const riffHeader = Buffer.alloc(12);
     riffHeader.write('RIFF', 0, 'ascii');
     riffHeader.writeUInt32LE(body.length + 4, 4);
@@ -138,10 +136,11 @@ async function buildSoundStickerAssets(stickerSourcePath, audioSourcePath, isVid
             '-t', '5',
             '-i', stickerSourcePath,
             '-an',
-            '-vf', `fps=15,${scalePadFilter}`,
+            '-vf', `fps=12,${scalePadFilter}`,
             '-vcodec', 'libwebp',
             '-loop', '0',
-            '-q:v', '55',
+            '-q:v', '45',
+            '-compression_level', '4',
             rawWebpPath
         ]);
     } else {
@@ -151,6 +150,7 @@ async function buildSoundStickerAssets(stickerSourcePath, audioSourcePath, isVid
             '-vf', scalePadFilter,
             '-vcodec', 'libwebp',
             '-q:v', '75',
+            '-compression_level', '4',
             rawWebpPath
         ]);
     }
@@ -165,22 +165,32 @@ async function buildSoundStickerAssets(stickerSourcePath, audioSourcePath, isVid
         '-ar', '48000',
         '-ac', '1',
         '-b:a', '64k',
+        '-avoid_negative_ts', 'make_zero',
         opusPath
     ]);
 
     const audioBuffer = fs.readFileSync(opusPath);
-    if (audioBuffer.length > 950000) {
+    if (audioBuffer.length > MAX_AUDIO_BYTES) {
         throw new Error('Encoded Opus audio exceeds ~950 KB limit');
     }
 
     const soundSha256 = crypto.createHash('sha256').update(audioBuffer).digest('base64');
+    const packId = crypto.createHash('sha256').update(`${PACK_NAME}:${PACK_AUTHOR}:${id}`).digest('hex').slice(0, 24);
+
     const exifChunk = buildWaExifChunk({
+        'sticker-pack-id': packId,
+        'sticker-pack-name': PACK_NAME,
+        'sticker-pack-publisher': PACK_AUTHOR,
         'sound-sha256': soundSha256,
         emojis: ['🔊']
     });
-    const taggedWebpBuffer = attachExifToWebp(fs.readFileSync(rawWebpPath), exifChunk, isVideoSticker);
 
+    const taggedWebpBuffer = attachExifToWebp(fs.readFileSync(rawWebpPath), exifChunk, isVideoSticker);
     safeUnlink(rawWebpPath);
+
+    if (taggedWebpBuffer.length > MAX_STICKER_BYTES) {
+        throw new Error('Encoded WebP sticker exceeds ~950 KB limit');
+    }
 
     return {
         stickerBuffer: taggedWebpBuffer,
@@ -191,15 +201,32 @@ async function buildSoundStickerAssets(stickerSourcePath, audioSourcePath, isVid
 
 async function sendNativeSoundSticker(sock, jid, stickerBuffer, audioBuffer, isAnimated) {
     const stickerMedia = await prepareWAMessageMedia(
-        { sticker: stickerBuffer, isAnimated },
+        {
+            sticker: stickerBuffer,
+            isAnimated,
+            width: 512,
+            height: 512
+        },
         { upload: sock.waUploadToServer }
     );
     const audioMedia = await prepareWAMessageMedia(
-        { audio: audioBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: false },
+        {
+            audio: audioBuffer,
+            mimetype: 'audio/ogg; codecs=opus',
+            ptt: false,
+            seconds: 5
+        },
         { upload: sock.waUploadToServer }
     );
 
-    const stickerBytes = Buffer.from(proto.Message.StickerMessage.encode(stickerMedia.stickerMessage).finish());
+    const stickerMsgObj = {
+        ...stickerMedia.stickerMessage,
+        isAnimated,
+        width: 512,
+        height: 512
+    };
+
+    const stickerBytes = Buffer.from(proto.Message.StickerMessage.encode(stickerMsgObj).finish());
     const audioBytes = Buffer.from(proto.Message.AudioMessage.encode(audioMedia.audioMessage).finish());
 
     const extendedStickerBytes = Buffer.concat([
@@ -225,6 +252,9 @@ async function sendNativeSoundSticker(sock, jid, stickerBuffer, audioBuffer, isA
     const waMsg = generateWAMessageFromContent(jid, {}, { userJid: sock.user.id });
     waMsg.message = {
         ...waMsg.message,
+        // Lets Baileys label the outgoing message as a sticker (mediatype="sticker").
+        // The bytes actually sent still come from rawWireMessage.
+        stickerMessage: stickerMsgObj,
         [customSymbol]: rawWireMessage
     };
 
@@ -233,7 +263,9 @@ async function sendNativeSoundSticker(sock, jid, stickerBuffer, audioBuffer, isA
         if (msgObj && msgObj[customSymbol]) {
             const bytes = msgObj[customSymbol];
             if (writer) {
-                writer.bytes(bytes);
+                // Nested encode (copy sent to your own devices): append as-is,
+                // because the caller already adds the length prefix.
+                writer._push((val, buf, pos) => buf.set(val, pos), bytes.length, bytes);
                 return writer;
             }
             return { finish: () => bytes };
@@ -356,7 +388,7 @@ async function startBot() {
                     id
                 );
 
-                console.log('Sending sound sticker to', jid);
+                console.log('Sending combined sound sticker to', jid);
                 await sendNativeSoundSticker(
                     sock,
                     jid,
@@ -364,15 +396,6 @@ async function startBot() {
                     assets.audioBuffer,
                     hasVideo
                 );
-
-                if (sock.user?.id) {
-                    const ownJid = `${sock.user.id.split(':')[0]}@s.whatsapp.net`;
-                    if (ownJid !== jid) {
-                        await sock.sendMessage(ownJid, {
-                            sticker: assets.stickerBuffer
-                        });
-                    }
-                }
 
                 console.log('Done sending!');
             } catch (err) {
